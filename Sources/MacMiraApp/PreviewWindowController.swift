@@ -34,7 +34,7 @@ final class TVPreviewWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "MacMira TV Preview"
+        win.title = "MacMira TV Preview (⌥-click to jump cursor, Esc to return)"
         win.contentView = view
         win.contentAspectRatio = NSSize(width: 16, height: 9)
         win.minSize = NSSize(width: 320, height: 180)
@@ -101,8 +101,23 @@ private final class PreviewCanvasView: NSView {
         CATransaction.commit()
     }
 
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            let mainBounds = CGDisplayBounds(CGMainDisplayID())
+            CGWarpMouseCursorPosition(CGPoint(x: mainBounds.midX, y: mainBounds.midY))
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
-        // Clicking inside the preview warps the cursor to that exact point on the virtual TV desktop.
+        // Require Option-click to warp the cursor so normal clicks on the preview never trap the mouse.
+        guard event.modifierFlags.contains(.option) else {
+            super.mouseDown(with: event)
+            return
+        }
         let loc = convert(event.locationInWindow, from: nil)
         guard bounds.width > 0, bounds.height > 0 else { return }
         let normX = max(0.0, min(1.0, loc.x / bounds.width))
