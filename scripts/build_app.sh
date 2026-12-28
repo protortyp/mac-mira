@@ -41,7 +41,9 @@ cat > "${CONTENTS}/Info.plist" << 'EOF'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>MacMira captures your display to stream it over Wi-Fi to your TV via Miracast.</string>
+    <string>MacMira captures your display to stream it over Wi-Fi to your TV.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>MacMira captures audio from apps shown on your TV so their sound plays on the TV instead of your Mac speakers.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MacMira discovers and connects to Miracast TVs on your local Wi-Fi network.</string>
     <key>NSBonjourServices</key>

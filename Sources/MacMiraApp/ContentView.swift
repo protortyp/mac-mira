@@ -342,10 +342,18 @@ struct ContentView: View {
 
                 Divider()
 
-                Toggle("Share system audio", isOn: $controller.shareAudio)
-                    .font(.system(size: 13))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                HStack {
+                    Text("Audio")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Picker("", selection: $controller.audioMode) {
+                        ForEach(CastingController.AudioMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
 
                 if controller.selectedSink?.transport.isDLNA != true {
                     Divider()

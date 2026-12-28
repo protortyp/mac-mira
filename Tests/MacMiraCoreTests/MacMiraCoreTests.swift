@@ -1,4 +1,5 @@
 import XCTest
+import CoreAudio
 @testable import MacMiraCore
 
 final class MacMiraCoreTests: XCTestCase {
@@ -182,5 +183,44 @@ final class MacMiraCoreTests: XCTestCase {
             "/AVTransport/abc-123/control.xml"
         )
         XCTAssertEqual(DLNAClient.xmlEscape("A & <B>"), "A &amp; &lt;B&gt;")
+    }
+
+    func testProcessAudioTapFloatToInt16AndResample() {
+        var samples: [Float] = [0.5, -0.5, 1.5, -1.5, 0.0, 0.25] // 3 stereo frames
+        let format48 = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        let data48: Data? = samples.withUnsafeMutableBytes { raw in
+            var abl = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafePointer(to: &abl) { ptr in
+                ProcessAudioTap.convertToStereoInt1648k(inputBufferList: ptr, format: format48)
+            }
+        }
+        XCTAssertEqual(data48?.count, 3 * 4)
+
+        var format44 = format48
+        format44.mSampleRate = 44_100
+        var frames441 = [Float](repeating: 0.25, count: 441 * 2)
+        let data44: Data? = frames441.withUnsafeMutableBytes { raw in
+            var abl = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafePointer(to: &abl) { ptr in
+                ProcessAudioTap.convertToStereoInt1648k(inputBufferList: ptr, format: format44)
+            }
+        }
+        XCTAssertEqual(data44?.count, 480 * 4)
     }
 }

@@ -156,7 +156,8 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         bitrateMbps: Int,
         useHighProfile: Bool,
         captureAudio: Bool = false,
-        audioIsAAC: Bool = true
+        audioIsAAC: Bool = true,
+        useExternalAudio: Bool = false
     ) async throws {
         stop()
 
@@ -169,6 +170,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             try setupAACEncoder()
         }
 
+        let scCapturesAudio = captureAudio && !useExternalAudio
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -176,8 +178,8 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.queueDepth = 4
         config.showsCursor = true
-        config.capturesAudio = captureAudio
-        if captureAudio {
+        config.capturesAudio = scCapturesAudio
+        if scCapturesAudio {
             config.sampleRate = 48_000
             config.channelCount = 2
             config.excludesCurrentProcessAudio = true
@@ -185,7 +187,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        if captureAudio {
+        if scCapturesAudio {
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
         self.stream = stream
@@ -204,8 +206,22 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
         try await stream.startCapture()
         startKeepaliveTimer()
-        let audioLabel = captureAudio ? (audioIsAAC ? " + AAC 48kHz" : " + LPCM 48kHz") : ""
+        let audioLabel: String
+        if !captureAudio {
+            audioLabel = ""
+        } else if useExternalAudio {
+            audioLabel = " + TV-only AAC 48kHz"
+        } else {
+            audioLabel = audioIsAAC ? " + AAC 48kHz" : " + LPCM 48kHz"
+        }
         onLog?("Capturing \(width)x\(height)@\(fps) fps (\(bitrateMbps) Mbps H.264\(audioLabel))")
+    }
+
+    public func ingestExternalPCM16(_ pcm16Interleaved: Data) {
+        guard !pcm16Interleaved.isEmpty else { return }
+        audioQueue.async { [weak self] in
+            self?.encodePCM16Locked(pcm16Interleaved)
+        }
     }
 
     public func forceNextKeyframe() {
@@ -466,7 +482,11 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
               !pcm16Interleaved.isEmpty else {
             return
         }
+        encodePCM16Locked(pcm16Interleaved)
+    }
 
+    private func encodePCM16Locked(_ pcm16Interleaved: Data) {
+        guard isRunning else { return }
         let now = CFAbsoluteTimeGetCurrent()
         lastAudioFrameTime = now
         let pts90k = UInt64(max(0.0, now - startHostTime) * 90_000.0)

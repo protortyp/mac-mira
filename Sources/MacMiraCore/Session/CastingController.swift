@@ -11,6 +11,13 @@ public final class CastingController: ObservableObject {
         public var id: String { rawValue }
     }
 
+    public enum AudioMode: String, CaseIterable, Identifiable {
+        case tvOnlyMutedLocal = "TV only"
+        case bothTVAndMac = "TV + Mac"
+        case off = "Off"
+        public var id: String { rawValue }
+    }
+
     public enum Phase: Equatable {
         case idle
         case connecting(String)
@@ -51,7 +58,7 @@ public final class CastingController: ObservableObject {
     @Published public var selectedDisplayID: UInt32?
     @Published public var selectedWindowID: UInt32?
     @Published public var prefer1080p: Bool = true
-    @Published public var shareAudio: Bool = true
+    @Published public var audioMode: AudioMode = .tvOnlyMutedLocal
     @Published public var bitrateMbps: Int = 8
     @Published public var sendSessionRequestFirst: Bool = false
     @Published public var manualPort: String = "7250"
@@ -71,6 +78,7 @@ public final class CastingController: ObservableObject {
     private var muxer: MPEGTSMuxer?
     private var rtpSender: RTPSender?
     private var screenEncoder: ScreenEncoder?
+    private var processAudioTap: ProcessAudioTap?
     private var statsTimer: Timer?
     private var streamStartedAt: Date?
     private var terminationObserver: NSObjectProtocol?
@@ -230,6 +238,7 @@ public final class CastingController: ObservableObject {
         guard let selection = currentCaptureSelection() else { return }
         do {
             try await enc.switchSelection(selection)
+            processAudioTap?.updateSelection(selection)
         } catch {
             appendLog("Live switch failed: \(error.localizedDescription)")
         }
@@ -371,7 +380,8 @@ public final class CastingController: ObservableObject {
         let width = prefer1080p ? 1920 : 1280
         let height = prefer1080p ? 1080 : 720
         let fps = 30
-        let captureAudio = shareAudio
+        let captureAudio = audioMode != .off
+        let useProcessTap = audioMode == .tvOnlyMutedLocal
 
         if shareMode == .desktop, let vID = virtualDisplay.displayID, selectedDisplayID == vID {
             _ = virtualDisplay.ensureDisplay(width: width, height: height, refreshRate: 60.0)
@@ -387,6 +397,17 @@ public final class CastingController: ObservableObject {
         self.httpTSServer = server
         self.screenEncoder = enc
         self.dlnaClient = client
+
+        if useProcessTap {
+            let tap = ProcessAudioTap()
+            tap.onLog = { [weak self] msg in
+                Task { @MainActor [weak self] in self?.appendLog(msg) }
+            }
+            tap.onPCM16Stereo48k = { pcm in
+                enc.ingestExternalPCM16(pcm)
+            }
+            self.processAudioTap = tap
+        }
 
         server.onLog = { [weak self] msg in
             Task { @MainActor [weak self] in self?.appendLog(msg) }
@@ -425,8 +446,12 @@ public final class CastingController: ObservableObject {
                     bitrateMbps: bitrateMbps,
                     useHighProfile: false,
                     captureAudio: captureAudio,
-                    audioIsAAC: true
+                    audioIsAAC: true,
+                    useExternalAudio: useProcessTap
                 )
+                if useProcessTap {
+                    self.processAudioTap?.start(tracking: selection)
+                }
 
                 // Wait briefly for the first IDR keyframe to populate the server's initial GOP buffer.
                 try? await Task.sleep(nanoseconds: 250_000_000)
@@ -465,7 +490,7 @@ public final class CastingController: ObservableObject {
         appendLog("Connecting to \(sinkLabel) (\(host):\(port)) via Miracast")
 
         let friendlyName = Host.current().localizedName ?? "MacBook"
-        let rtsp = WFDSession(listenPort: 7236, localRTPPort: 19000, prefer1080p: prefer1080p, enableAudio: shareAudio)
+        let rtsp = WFDSession(listenPort: 7236, localRTPPort: 19000, prefer1080p: prefer1080p, enableAudio: audioMode != .off)
         let mice = MICEClient()
 
         self.wfdSession = rtsp
@@ -575,6 +600,18 @@ public final class CastingController: ObservableObject {
             rtp.sendTSPackets(tsPackets, timestamp90k: pts90k)
         }
 
+        let useProcessTap = params.useAudio && audioMode == .tvOnlyMutedLocal
+        if useProcessTap {
+            let tap = ProcessAudioTap()
+            tap.onLog = { [weak self] msg in
+                Task { @MainActor [weak self] in self?.appendLog(msg) }
+            }
+            tap.onPCM16Stereo48k = { pcm in
+                enc.ingestExternalPCM16(pcm)
+            }
+            self.processAudioTap = tap
+        }
+
         do {
             try rtp.start(host: params.sinkHost, remotePort: params.sinkRTPPort, localPort: params.localRTPPort)
             try await enc.start(
@@ -585,8 +622,12 @@ public final class CastingController: ObservableObject {
                 bitrateMbps: bitrateMbps,
                 useHighProfile: params.profile == 0x02,
                 captureAudio: params.useAudio,
-                audioIsAAC: params.audioIsAAC
+                audioIsAAC: params.audioIsAAC,
+                useExternalAudio: useProcessTap
             )
+            if useProcessTap {
+                self.processAudioTap?.start(tracking: selection)
+            }
             startStatsTimer()
         } catch {
             appendLog("Failed to start capture/RTP: \(error.localizedDescription)")
@@ -621,6 +662,9 @@ public final class CastingController: ObservableObject {
         statsTimer?.invalidate()
         statsTimer = nil
         streamStartedAt = nil
+
+        processAudioTap?.stop()
+        processAudioTap = nil
 
         screenEncoder?.stop()
         screenEncoder = nil
