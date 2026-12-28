@@ -13,7 +13,17 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "MacMiraVirtualDisplay",
+            path: "Sources/MacMiraVirtualDisplay",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+            ]
+        ),
+        .target(
             name: "MacMiraCore",
+            dependencies: ["MacMiraVirtualDisplay"],
             path: "Sources/MacMiraCore",
             linkerSettings: [
                 .linkedFramework("Network"),
@@ -22,6 +32,7 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("AppKit"),
             ]
         ),
