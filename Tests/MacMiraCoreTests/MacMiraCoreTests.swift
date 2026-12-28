@@ -137,4 +137,31 @@ final class MacMiraCoreTests: XCTestCase {
         XCTAssertFalse(mgr.isActive)
         XCTAssertNil(mgr.displayID)
     }
+
+    func testSinkNameCleaningAndMatching() {
+        XCTAssertEqual(
+            MiracastSink.stripCollisionSuffix("[LG] webOS TV US662H9ZC_24:25_24:25_24:25_24:25"),
+            "[LG] webOS TV US662H9ZC"
+        )
+        let info = UPnPDeviceInfo(
+            friendlyName: "Living Room LG",
+            modelName: "43US662H9ZC",
+            serialNumber: "803MAXs7Z002",
+            wifiMAC: "80:5b:65:a3:dd:2c",
+            wiredMAC: "7c:64:6c:24:20:29"
+        )
+        let sink = MiracastSink(
+            id: "test",
+            name: "[LG] webOS TV US662H9ZC_04:fc",
+            hostname: "LGwebOSID-5.local.",
+            ipv4: "10.40.2.236",
+            upnpInfo: info
+        )
+        XCTAssertEqual(sink.cleanDisplayName, "803MAXs7Z002")
+        XCTAssertEqual(sink.cleanHostname, "LGwebOSID-5.local")
+        XCTAssertTrue(sink.matches(query: "2.236", customNickname: nil))
+        XCTAssertTrue(sink.matches(query: "80:5b", customNickname: nil))
+        XCTAssertTrue(sink.matches(query: "room 803", customNickname: "Room 803"))
+        XCTAssertFalse(sink.matches(query: "10.40.9.9", customNickname: nil))
+    }
 }

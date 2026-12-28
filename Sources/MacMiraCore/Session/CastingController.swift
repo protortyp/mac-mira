@@ -38,7 +38,13 @@ public final class CastingController: ObservableObject {
     @Published public private(set) var displays: [CaptureTarget] = []
     @Published public private(set) var windows: [WindowTarget] = []
     @Published public private(set) var virtualDisplayActive: Bool = false
+    @Published public private(set) var nicknames: [String: String] = [:]
 
+    @Published public var tvQuery: String = "" {
+        didSet {
+            autoSelectIfUniqueMatch()
+        }
+    }
     @Published public var selectedSinkID: String?
     @Published public var shareMode: ShareMode = .desktop
     @Published public var selectedDisplayID: UInt32?
@@ -47,7 +53,6 @@ public final class CastingController: ObservableObject {
     @Published public var shareAudio: Bool = true
     @Published public var bitrateMbps: Int = 8
     @Published public var sendSessionRequestFirst: Bool = false
-    @Published public var manualHost: String = ""
     @Published public var manualPort: String = "7250"
 
     @Published public private(set) var phase: Phase = .idle
@@ -73,14 +78,21 @@ public final class CastingController: ObservableObject {
         return df
     }()
 
+    private static let nicknamesKey = "com.macmira.tvNicknames"
+
     public init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.nicknamesKey) as? [String: String] {
+            self.nicknames = saved
+        }
+
         discovery.onUpdate = { [weak self] updated in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sinks = updated
-                if self.selectedSinkID == nil, let first = updated.first {
+                if self.selectedSinkID == nil, let first = self.filteredSinks.first {
                     self.selectedSinkID = first.id
                 }
+                self.autoSelectIfUniqueMatch()
             }
         }
         discovery.onLog = { [weak self] msg in
@@ -217,6 +229,70 @@ public final class CastingController: ObservableObject {
         }
     }
 
+    public var filteredSinks: [MiracastSink] {
+        let matched = sinks.filter { sink in
+            sink.matches(query: tvQuery, customNickname: nickname(for: sink))
+        }
+        return matched.sorted { lhs, rhs in
+            let lhsNamed = nickname(for: lhs) != nil
+            let rhsNamed = nickname(for: rhs) != nil
+            if lhsNamed != rhsNamed { return lhsNamed }
+            if lhs.sessionAvailable != rhs.sessionAvailable { return lhs.sessionAvailable }
+            return (lhs.ipv4 ?? lhs.name).localizedCaseInsensitiveCompare(rhs.ipv4 ?? rhs.name) == .orderedAscending
+        }
+    }
+
+    public var directIPCandidate: String? {
+        let trimmed = tvQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let hostPart = trimmed.split(separator: ":").first.map(String.init) ?? trimmed
+        let octets = hostPart.split(separator: ".")
+        guard octets.count == 4, octets.allSatisfy({ UInt8($0) != nil }) else { return nil }
+        return hostPart
+    }
+
+    public func nickname(for sink: MiracastSink) -> String? {
+        if let n = nicknames[sink.stableKey], !n.isEmpty { return n }
+        if let ipv4 = sink.ipv4, let n = nicknames["ip:\(ipv4)"], !n.isEmpty { return n }
+        return nil
+    }
+
+    public func displayTitle(for sink: MiracastSink) -> String {
+        if let nick = nickname(for: sink) {
+            return nick
+        }
+        return sink.cleanDisplayName
+    }
+
+    public func setNickname(_ name: String, for sink: MiracastSink) {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            nicknames.removeValue(forKey: sink.stableKey)
+            if let ipv4 = sink.ipv4 {
+                nicknames.removeValue(forKey: "ip:\(ipv4)")
+            }
+        } else {
+            nicknames[sink.stableKey] = cleaned
+        }
+        UserDefaults.standard.set(nicknames, forKey: Self.nicknamesKey)
+    }
+
+    private func autoSelectIfUniqueMatch() {
+        let matches = filteredSinks
+        if matches.count == 1, let only = matches.first {
+            selectedSinkID = only.id
+        } else if matches.isEmpty, directIPCandidate != nil {
+            selectedSinkID = nil
+        }
+    }
+
+    public var canConnect: Bool {
+        if let id = selectedSinkID, sinks.contains(where: { $0.id == id && $0.connectHost != nil }) {
+            return true
+        }
+        return directIPCandidate != nil
+    }
+
     public func connectToSelected() {
         let host: String
         let port: UInt16
@@ -227,13 +303,13 @@ public final class CastingController: ObservableObject {
            let resolved = sink.connectHost {
             host = resolved
             port = sink.port
-            label = sink.name
-        } else if !manualHost.trimmingCharacters(in: .whitespaces).isEmpty {
-            host = manualHost.trimmingCharacters(in: .whitespaces)
+            label = displayTitle(for: sink)
+        } else if let directIP = directIPCandidate {
+            host = directIP
             port = UInt16(manualPort) ?? 7250
-            label = host
+            label = directIP
         } else {
-            phase = .error("Select a TV or enter an IP address.")
+            phase = .error("Select a TV or type its IP address.")
             return
         }
 

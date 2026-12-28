@@ -3,8 +3,9 @@ import MacMiraCore
 
 struct ContentView: View {
     @StateObject private var controller = CastingController()
-    @State private var showManualIP = false
     @State private var showLog = false
+    @State private var renamingSinkID: String?
+    @State private var renameDraft: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -14,9 +15,6 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     tvSection
-                    if showManualIP {
-                        manualAddressSection
-                    }
                     sourceSection
                     settingsSection
                     if showLog {
@@ -69,34 +67,93 @@ struct ContentView: View {
     private var tvSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Nearby TVs")
+                Text("TV")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button(showManualIP ? "Hide IP entry" : "Enter IP") {
-                    showManualIP.toggle()
+                if !controller.tvQuery.isEmpty {
+                    Button("Clear") {
+                        controller.tvQuery = ""
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
             }
 
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                TextField("Filter by name, IP, hostname, or MAC — or type any TV IP", text: $controller.tvQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(nsColor: .textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            )
+
             VStack(spacing: 0) {
-                if controller.sinks.isEmpty {
-                    Text("Searching for Miracast displays on this Wi-Fi...")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
+                let rows = controller.filteredSinks
+                if rows.isEmpty {
+                    if let directIP = controller.directIPCandidate {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Color.primary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Direct IP: \(directIP)")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("\(directIP):\(controller.manualPort)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Color.primary.opacity(0.06))
+                    } else if controller.sinks.isEmpty {
+                        Text("Searching for Miracast displays on this Wi-Fi...")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    } else {
+                        Text("No discovered TV matches \"\(controller.tvQuery)\". Enter a full IP (e.g. 10.40.2.236) to connect directly.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                    }
                 } else {
-                    ForEach(Array(controller.sinks.enumerated()), id: \.element.id) { index, sink in
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, sink in
                         SinkRow(
                             sink: sink,
-                            isSelected: controller.selectedSinkID == sink.id
-                        ) {
-                            controller.selectedSinkID = sink.id
-                        }
-                        if index < controller.sinks.count - 1 {
+                            title: controller.displayTitle(for: sink),
+                            hasNickname: controller.nickname(for: sink) != nil,
+                            isSelected: controller.selectedSinkID == sink.id,
+                            isRenaming: renamingSinkID == sink.id,
+                            renameDraft: $renameDraft,
+                            onSelect: { controller.selectedSinkID = sink.id },
+                            onStartRename: {
+                                renameDraft = controller.nickname(for: sink) ?? ""
+                                renamingSinkID = sink.id
+                            },
+                            onCommitRename: {
+                                controller.setNickname(renameDraft, for: sink)
+                                renamingSinkID = nil
+                            },
+                            onCancelRename: {
+                                renamingSinkID = nil
+                            }
+                        )
+                        if index < rows.count - 1 {
                             Divider().padding(.leading, 14)
                         }
                     }
@@ -108,21 +165,6 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
             )
-        }
-    }
-
-    private var manualAddressSection: some View {
-        HStack(spacing: 10) {
-            TextField("TV IP address (e.g. 10.40.2.236)", text: $controller.manualHost)
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: controller.manualHost) { _, newValue in
-                    if !newValue.isEmpty {
-                        controller.selectedSinkID = nil
-                    }
-                }
-            TextField("Port", text: $controller.manualPort)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 72)
         }
     }
 
@@ -367,7 +409,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.primary)
-                .disabled(controller.selectedSinkID == nil && controller.manualHost.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(!controller.canConnect)
             }
         }
         .padding(.horizontal, 20)
@@ -391,50 +433,86 @@ struct ContentView: View {
 
 private struct SinkRow: View {
     let sink: MiracastSink
+    let title: String
+    let hasNickname: Bool
     let isSelected: Bool
+    let isRenaming: Bool
+    @Binding var renameDraft: String
     let onSelect: () -> Void
+    let onStartRename: () -> Void
+    let onCommitRename: () -> Void
+    let onCancelRename: () -> Void
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 12) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 14))
-                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+        HStack(spacing: 12) {
+            if isRenaming {
+                TextField("Label (e.g. Room 803)", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .onSubmit(onCommitRename)
+                Button("Save", action: onCommitRename)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.primary)
+                    .controlSize(.small)
+                Button("Cancel", action: onCancelRename)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Button(action: onSelect) {
+                    HStack(spacing: 12) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14))
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(sink.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(metadataLine)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(title)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if hasNickname {
+                                    Text(sink.cleanDisplayName)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Text(metadataLine)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if !sink.sessionAvailable {
+                            Text("Busy")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
 
-                Spacer()
-
-                if !sink.sessionAvailable {
-                    Text("Busy")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Button("Rename", action: onStartRename)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
-            .contentShape(Rectangle())
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
     }
 
     private var metadataLine: String {
         var parts: [String] = [sink.displayAddress]
-        if let mac = sink.p2pMAC {
-            parts.append(mac)
+        if let host = sink.cleanHostname, host != sink.ipv4 {
+            parts.append(host)
         }
-        if let ver = sink.protocolVersion {
-            parts.append("v\(ver)")
+        if let mac = sink.displayMAC {
+            parts.append(mac)
         }
         return parts.joined(separator: "  ")
     }

@@ -14,29 +14,76 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     public let hdcpVersion: String?
     public let sessionAvailable: Bool
     public let p2pMAC: String?
+    public let upnpInfo: UPnPDeviceInfo?
     public let rawTXT: [String: String]
+
+    public var stableKey: String {
+        if let mac = displayMAC, !mac.isEmpty { return "mac:\(mac.lowercased())" }
+        if let ipv4, !ipv4.isEmpty { return "ip:\(ipv4)" }
+        return id
+    }
+
+    public var displayMAC: String? {
+        upnpInfo?.wifiMAC ?? p2pMAC
+    }
+
+    public var cleanDisplayName: String {
+        if let serial = upnpInfo?.serialNumber, !serial.isEmpty {
+            return serial
+        }
+        if let fn = upnpInfo?.friendlyName, !fn.isEmpty {
+            return fn
+        }
+        return Self.stripCollisionSuffix(name)
+    }
+
+    public var cleanHostname: String? {
+        guard let hostname, !hostname.isEmpty else { return nil }
+        return hostname.hasSuffix(".") ? String(hostname.dropLast()) : hostname
+    }
 
     public var displayAddress: String {
         if let ipv4, !ipv4.isEmpty {
             return "\(ipv4):\(port)"
         }
-        if let hostname, !hostname.isEmpty {
-            return "\(hostname):\(port)"
+        if let host = cleanHostname {
+            return "\(host):\(port)"
         }
         return "port \(port)"
     }
 
     public var connectHost: String? {
         if let ipv4, !ipv4.isEmpty { return ipv4 }
-        if let hostname, !hostname.isEmpty { return hostname }
+        if let host = cleanHostname { return host }
         return nil
     }
 
-    public var shortMAC: String? {
-        guard let p2pMAC, !p2pMAC.isEmpty else { return nil }
-        let parts = p2pMAC.split(separator: ":")
-        guard parts.count >= 2 else { return p2pMAC }
-        return parts.suffix(2).joined(separator: ":").uppercased()
+    public func matches(query: String, customNickname: String?) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        let fields: [String?] = [
+            customNickname,
+            name,
+            cleanDisplayName,
+            cleanHostname,
+            ipv4,
+            displayAddress,
+            p2pMAC,
+            upnpInfo?.wifiMAC,
+            upnpInfo?.wiredMAC,
+            upnpInfo?.modelName,
+            upnpInfo?.serialNumber,
+        ]
+        return fields.compactMap { $0?.lowercased() }.contains { $0.contains(q) }
+    }
+
+    public static func stripCollisionSuffix(_ raw: String) -> String {
+        // Avahi/mDNS appends repeated "_xx:yy" suffixes when multiple identical hotel TVs share a VLAN.
+        let pattern = #"(_[0-9a-fA-F]{2}:[0-9a-fA-F]{2})+$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let stripped = regex.stringByReplacingMatches(in: raw, range: range, withTemplate: "")
+        return stripped.isEmpty ? raw : stripped
     }
 
     public init(
@@ -50,6 +97,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
         hdcpVersion: String? = nil,
         sessionAvailable: Bool = true,
         p2pMAC: String? = nil,
+        upnpInfo: UPnPDeviceInfo? = nil,
         rawTXT: [String: String] = [:]
     ) {
         self.id = id
@@ -62,6 +110,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
         self.hdcpVersion = hdcpVersion
         self.sessionAvailable = sessionAvailable
         self.p2pMAC = p2pMAC
+        self.upnpInfo = upnpInfo
         self.rawTXT = rawTXT
     }
 }
@@ -97,7 +146,7 @@ private final class PassiveResolver: @unchecked Sendable {
             name,
             type,
             domain,
-            Self.resolveCallback,
+            PassiveResolver.resolveCallback,
             ctx
         )
         if err == kDNSServiceErr_NoError, let sdRef {
@@ -133,7 +182,6 @@ private final class PassiveResolver: @unchecked Sendable {
             resolver.resolveRef = nil
         }
 
-        // Emit hostname + port immediately, then resolve IPv4 via passive mDNS A-record lookup.
         resolver.onResolved(resolver.sinkID, host, nil, port)
 
         var addrRef: DNSServiceRef?
@@ -175,6 +223,7 @@ public final class SinkDiscovery: @unchecked Sendable {
     private var browser: NWBrowser?
     private var resultsByID: [String: MiracastSink] = [:]
     private var activeResolvers: [String: PassiveResolver] = [:]
+    private var enrichedIPs = Set<String>()
 
     public var onUpdate: (@Sendable ([MiracastSink]) -> Void)?
     public var onLog: (@Sendable (String) -> Void)?
@@ -183,6 +232,9 @@ public final class SinkDiscovery: @unchecked Sendable {
 
     public func start() {
         stop()
+        queue.sync {
+            enrichedIPs.removeAll()
+        }
         let params = NWParameters.tcp
         params.includePeerToPeer = false
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.serviceType, domain: "local.")
@@ -248,6 +300,7 @@ public final class SinkDiscovery: @unchecked Sendable {
                 hdcpVersion: txt["Hdcp"] ?? existing?.hdcpVersion,
                 sessionAvailable: sesAvail,
                 p2pMAC: txt["p2pMAC"] ?? existing?.p2pMAC,
+                upnpInfo: existing?.upnpInfo,
                 rawTXT: txt.isEmpty ? (existing?.rawTXT ?? [:]) : txt
             )
             resultsByID[id] = sink
@@ -265,7 +318,6 @@ public final class SinkDiscovery: @unchecked Sendable {
         emitUpdate()
     }
 
-    // Passive mDNS SRV/A resolution avoids opening TCP connections to unrelated TVs on shared Wi-Fi.
     private func startPassiveResolve(id: String, name: String, type: String, domain: String) {
         let resolver = PassiveResolver(
             sinkID: id,
@@ -286,10 +338,12 @@ public final class SinkDiscovery: @unchecked Sendable {
                 hdcpVersion: existing.hdcpVersion,
                 sessionAvailable: existing.sessionAvailable,
                 p2pMAC: existing.p2pMAC,
+                upnpInfo: existing.upnpInfo,
                 rawTXT: existing.rawTXT
             )
-            if ipv4 != nil {
+            if let ipv4 {
                 self.activeResolvers.removeValue(forKey: sinkID)
+                self.maybeEnrichViaUPnP(sinkID: sinkID, ipv4: ipv4)
             }
             self.emitUpdate()
         }
@@ -302,12 +356,37 @@ public final class SinkDiscovery: @unchecked Sendable {
         }
     }
 
+    private func maybeEnrichViaUPnP(sinkID: String, ipv4: String) {
+        guard enrichedIPs.insert(ipv4).inserted else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let info = await SinkEnricher.fetchUPnPInfo(ipv4: ipv4) else { return }
+            self?.queue.async { [weak self] in
+                guard let self, let existing = self.resultsByID[sinkID] else { return }
+                self.resultsByID[sinkID] = MiracastSink(
+                    id: existing.id,
+                    name: existing.name,
+                    hostname: existing.hostname,
+                    ipv4: existing.ipv4,
+                    port: existing.port,
+                    deviceName: existing.deviceName,
+                    protocolVersion: existing.protocolVersion,
+                    hdcpVersion: existing.hdcpVersion,
+                    sessionAvailable: existing.sessionAvailable,
+                    p2pMAC: existing.p2pMAC,
+                    upnpInfo: info,
+                    rawTXT: existing.rawTXT
+                )
+                self.emitUpdate()
+            }
+        }
+    }
+
     private func emitUpdate() {
         let sorted = resultsByID.values.sorted {
             if $0.sessionAvailable != $1.sessionAvailable {
                 return $0.sessionAvailable && !$1.sessionAvailable
             }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+            return ($0.ipv4 ?? $0.name).localizedCaseInsensitiveCompare($1.ipv4 ?? $1.name) == .orderedAscending
         }
         onUpdate?(sorted)
     }

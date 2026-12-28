@@ -46,10 +46,10 @@ struct MacMiraCLI {
 
         print("Found \(sinks.count) Miracast display(s):")
         for sink in sinks {
-            let mac = sink.p2pMAC ?? "-"
+            let host = sink.cleanHostname ?? "-"
+            let mac = sink.displayMAC ?? "-"
             let avail = sink.sessionAvailable ? "available" : "busy"
-            let proto = sink.protocolVersion ?? "-"
-            print("  \(sink.name) | \(sink.displayAddress) | MAC \(mac) | v\(proto) | \(avail)")
+            print("  \(sink.cleanDisplayName) | \(sink.displayAddress) | \(host) | MAC \(mac) | \(avail)")
         }
     }
 }
