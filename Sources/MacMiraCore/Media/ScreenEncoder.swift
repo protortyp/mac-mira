@@ -85,6 +85,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     public var onEncodedFrame: (@Sendable (_ annexB: Data, _ pts90k: UInt64, _ isKeyframe: Bool) -> Void)?
     public var onEncodedAudio: (@Sendable (_ payload: Data, _ pts90k: UInt64) -> Void)?
+    public var onPreviewSurface: (@Sendable (_ surface: IOSurfaceRef) -> Void)?
     public var onLog: (@Sendable (String) -> Void)?
     public var onError: (@Sendable (Error) -> Void)?
 
@@ -355,8 +356,9 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: profile)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: max(1, fps) as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 1.0 as CFNumber)
+        let keyframeInterval = max(1, fps / 2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: keyframeInterval as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 0.5 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitRate as CFNumber)
         let dataRateLimits: [Int] = [bitRate / 4, 1]
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
@@ -431,6 +433,10 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let now = CFAbsoluteTimeGetCurrent()
         lastPixelBuffer = pixelBuffer
         lastVideoFrameTime = now
+
+        if let onPreviewSurface, let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
+            onPreviewSurface(surface)
+        }
 
         let elapsed = max(0.0, now - startHostTime)
         let pts = CMTime(seconds: elapsed, preferredTimescale: 90_000)

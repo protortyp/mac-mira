@@ -3,6 +3,7 @@ import MacMiraCore
 
 struct ContentView: View {
     @StateObject private var controller = CastingController()
+    @State private var previewController = TVPreviewWindowController()
     @State private var showLog = false
     @State private var renamingSinkID: String?
     @State private var renameDraft: String = ""
@@ -33,6 +34,16 @@ struct ContentView: View {
         }
         .onDisappear {
             controller.stopDiscovery()
+        }
+        .onChange(of: controller.virtualDisplayID) { _, newID in
+            if let id = newID {
+                Task {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    previewController.show(displayID: id)
+                }
+            } else {
+                previewController.close()
+            }
         }
     }
 
@@ -229,7 +240,11 @@ struct ContentView: View {
                     display: display,
                     isSelected: controller.selectedDisplayID == display.id,
                     onSelect: { controller.selectDisplay(display.id) },
-                    onRemoveVirtual: display.isVirtual ? { controller.removeVirtualDisplay() } : nil
+                    onPreviewVirtual: display.isVirtual ? { previewController.show(displayID: display.id) } : nil,
+                    onRemoveVirtual: display.isVirtual ? {
+                        previewController.close()
+                        controller.removeVirtualDisplay()
+                    } : nil
                 )
                 if index < controller.displays.count - 1 || !controller.virtualDisplayActive {
                     Divider().padding(.leading, 14)
@@ -524,6 +539,7 @@ private struct DisplayRow: View {
     let display: CaptureTarget
     let isSelected: Bool
     let onSelect: () -> Void
+    let onPreviewVirtual: (() -> Void)?
     let onRemoveVirtual: (() -> Void)?
 
     var body: some View {
@@ -550,6 +566,14 @@ private struct DisplayRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let onPreviewVirtual {
+                Button("Preview") {
+                    onPreviewVirtual()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
 
             if let onRemoveVirtual {
                 Button("Remove") {

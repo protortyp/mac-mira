@@ -38,6 +38,7 @@ public final class CastingController: ObservableObject {
     @Published public private(set) var displays: [CaptureTarget] = []
     @Published public private(set) var windows: [WindowTarget] = []
     @Published public private(set) var virtualDisplayActive: Bool = false
+    @Published public private(set) var virtualDisplayID: UInt32?
     @Published public private(set) var nicknames: [String: String] = [:]
 
     @Published public var tvQuery: String = "" {
@@ -176,6 +177,7 @@ public final class CastingController: ObservableObject {
             return
         }
         virtualDisplayActive = true
+        virtualDisplayID = displayID
         shareMode = .desktop
         selectedDisplayID = displayID
         appendLog("Created Extended TV Desktop (\(width)x\(height), ID \(displayID)) to the right of your main display")
@@ -194,6 +196,7 @@ public final class CastingController: ObservableObject {
         let removedID = virtualDisplay.displayID
         virtualDisplay.destroy()
         virtualDisplayActive = false
+        virtualDisplayID = nil
         if removedID != nil {
             appendLog("Removed Extended TV Desktop")
         }
@@ -526,6 +529,10 @@ public final class CastingController: ObservableObject {
 
     public func stopCasting(sendStopMessage: Bool = true) {
         stopMediaAndNetwork(sendStopMessage: sendStopMessage)
+        // Return any windows moved onto the virtual TV desktop back to the main screen on stop.
+        if sendStopMessage && virtualDisplayActive {
+            removeVirtualDisplay()
+        }
         if case .error = phase {
             // Keep error visible until next connect
         } else {
