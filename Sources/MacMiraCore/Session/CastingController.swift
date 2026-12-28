@@ -65,20 +65,22 @@ public final class CastingController: ObservableObject {
     private let virtualDisplay = VirtualDisplayManager()
     private var miceClient: MICEClient?
     private var wfdSession: WFDSession?
+    private var dlnaClient: DLNAClient?
+    private var httpTSServer: HTTPTSServer?
     private var muxer: MPEGTSMuxer?
     private var rtpSender: RTPSender?
     private var screenEncoder: ScreenEncoder?
     private var statsTimer: Timer?
     private var streamStartedAt: Date?
     private var terminationObserver: NSObjectProtocol?
+    private var userManuallyPickedSink = false
 
+    private static let nicknamesKey = "com.macmira.tvNicknames"
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
         return df
     }()
-
-    private static let nicknamesKey = "com.macmira.tvNicknames"
 
     public init() {
         if let saved = UserDefaults.standard.dictionary(forKey: Self.nicknamesKey) as? [String: String] {
@@ -89,8 +91,15 @@ public final class CastingController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sinks = updated
-                if self.selectedSinkID == nil, let first = self.filteredSinks.first {
-                    self.selectedSinkID = first.id
+                if !self.userManuallyPickedSink {
+                    // Prefer DLNA MediaRenderers automatically once discovered.
+                    if let dlna = self.filteredSinks.first(where: { $0.transport.isDLNA }) {
+                        self.selectedSinkID = dlna.id
+                    } else if self.selectedSinkID == nil, let first = self.filteredSinks.first {
+                        self.selectedSinkID = first.id
+                    }
+                } else if let sel = self.selectedSinkID, !updated.contains(where: { $0.id == sel }) {
+                    self.selectedSinkID = self.filteredSinks.first?.id
                 }
                 self.autoSelectIfUniqueMatch()
             }
@@ -111,6 +120,16 @@ public final class CastingController: ObservableObject {
                 self?.removeVirtualDisplay()
             }
         }
+    }
+
+    public var selectedSink: MiracastSink? {
+        guard let id = selectedSinkID else { return nil }
+        return sinks.first { $0.id == id }
+    }
+
+    public func selectSink(_ id: String) {
+        userManuallyPickedSink = true
+        selectedSinkID = id
     }
 
     public func startDiscovery() {
@@ -162,7 +181,6 @@ public final class CastingController: ObservableObject {
         appendLog("Created Extended TV Desktop (\(width)x\(height), ID \(displayID)) to the right of your main display")
 
         Task {
-            // Give WindowServer a moment to register the new virtual display before querying ScreenCaptureKit.
             try? await Task.sleep(nanoseconds: 350_000_000)
             await refreshSources()
             selectedDisplayID = displayID
@@ -237,6 +255,7 @@ public final class CastingController: ObservableObject {
             let lhsNamed = nickname(for: lhs) != nil
             let rhsNamed = nickname(for: rhs) != nil
             if lhsNamed != rhsNamed { return lhsNamed }
+            if lhs.transport.isDLNA != rhs.transport.isDLNA { return lhs.transport.isDLNA }
             if lhs.sessionAvailable != rhs.sessionAvailable { return lhs.sessionAvailable }
             return (lhs.ipv4 ?? lhs.name).localizedCaseInsensitiveCompare(rhs.ipv4 ?? rhs.name) == .orderedAscending
         }
@@ -287,48 +306,160 @@ public final class CastingController: ObservableObject {
     }
 
     public var canConnect: Bool {
-        if let id = selectedSinkID, sinks.contains(where: { $0.id == id && $0.connectHost != nil }) {
+        if let sink = selectedSink, sink.connectHost != nil {
             return true
         }
         return directIPCandidate != nil
     }
 
     public func connectToSelected() {
-        let host: String
-        let port: UInt16
-        let label: String
-
-        if let id = selectedSinkID,
-           let sink = sinks.first(where: { $0.id == id }),
-           let resolved = sink.connectHost {
-            host = resolved
-            port = sink.port
-            label = displayTitle(for: sink)
-        } else if let directIP = directIPCandidate {
-            host = directIP
-            port = UInt16(manualPort) ?? 7250
-            label = directIP
-        } else {
-            phase = .error("Select a TV or type its IP address.")
-            return
-        }
-
         if shareMode == .window && selectedWindowID == nil {
             phase = .error("Select a window to share.")
             return
         }
 
-        startCasting(host: host, port: port, sinkLabel: label)
+        if let sink = selectedSink, let host = sink.connectHost {
+            let label = displayTitle(for: sink)
+            switch sink.transport {
+            case .dlna(let controlURL):
+                startDLNACasting(host: host, controlURLString: controlURL, sinkLabel: label)
+            case .mice:
+                startMICECasting(host: host, port: sink.port, sinkLabel: label)
+            }
+            return
+        }
+
+        if let directIP = directIPCandidate {
+            phase = .connecting("Checking \(directIP)...")
+            appendLog("Probing \(directIP) for DLNA MediaRenderer...")
+            Task {
+                if let renderer = await DLNADiscovery.probeRenderer(ipv4: directIP) {
+                    appendLog("Detected DLNA MediaRenderer '\(renderer.friendlyName)' on \(directIP)")
+                    startDLNACasting(
+                        host: directIP,
+                        controlURLString: renderer.avTransportControlURL,
+                        sinkLabel: renderer.friendlyName
+                    )
+                } else {
+                    let port = UInt16(manualPort) ?? 7250
+                    startMICECasting(host: directIP, port: port, sinkLabel: directIP)
+                }
+            }
+            return
+        }
+
+        phase = .error("Select a TV or type its IP address.")
     }
 
-    public func startCasting(host: String, port: UInt16 = 7250, sinkLabel: String) {
+    public func startDLNACasting(host: String, controlURLString: String, sinkLabel: String) {
+        stopCasting(sendStopMessage: false)
+        logs.removeAll()
+        packetsSent = 0
+        megabytesSent = 0
+        elapsedSeconds = 0
+        phase = .connecting("Starting live stream for \(sinkLabel)...")
+        appendLog("Connecting to \(sinkLabel) (\(host)) via DLNA")
+
+        guard let controlURL = URL(string: controlURLString) else {
+            phase = .error("Invalid DLNA control URL")
+            return
+        }
+
+        let width = prefer1080p ? 1920 : 1280
+        let height = prefer1080p ? 1080 : 720
+        let fps = 30
+        let captureAudio = shareAudio
+
+        if shareMode == .desktop, let vID = virtualDisplay.displayID, selectedDisplayID == vID {
+            _ = virtualDisplay.ensureDisplay(width: width, height: height, refreshRate: 60.0)
+        }
+
+        let selection = currentCaptureSelection() ?? .display(CGMainDisplayID())
+        let mux = MPEGTSMuxer(includeAudio: captureAudio, audioIsAAC: true)
+        let server = HTTPTSServer()
+        let enc = ScreenEncoder()
+        let client = DLNAClient(controlURL: controlURL)
+
+        self.muxer = mux
+        self.httpTSServer = server
+        self.screenEncoder = enc
+        self.dlnaClient = client
+
+        server.onLog = { [weak self] msg in
+            Task { @MainActor [weak self] in self?.appendLog(msg) }
+        }
+        server.onClientConnected = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.screenEncoder?.forceNextKeyframe()
+            }
+        }
+        enc.onLog = { [weak self] msg in
+            Task { @MainActor [weak self] in self?.appendLog(msg) }
+        }
+        enc.onError = { [weak self] err in
+            Task { @MainActor [weak self] in
+                self?.phase = .error("Capture error: \(err.localizedDescription)")
+                self?.stopMediaAndNetwork(sendStopMessage: true)
+            }
+        }
+        enc.onEncodedFrame = { annexB, pts90k, isKeyframe in
+            let tsPackets = mux.muxVideo(annexB: annexB, pts90k: pts90k, isKeyframe: isKeyframe)
+            server.broadcastTSPackets(tsPackets, isKeyframe: isKeyframe)
+        }
+        enc.onEncodedAudio = { payload, pts90k in
+            let tsPackets = mux.muxAudio(payload: payload, pts90k: pts90k)
+            server.broadcastTSPackets(tsPackets, isKeyframe: false)
+        }
+
+        Task {
+            do {
+                let boundPort = try await server.start(preferredPort: 18765)
+                try await enc.start(
+                    selection: selection,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    bitrateMbps: bitrateMbps,
+                    useHighProfile: false,
+                    captureAudio: captureAudio,
+                    audioIsAAC: true
+                )
+
+                // Wait briefly for the first IDR keyframe to populate the server's initial GOP buffer.
+                try? await Task.sleep(nanoseconds: 250_000_000)
+
+                let localIP = WFDSession.localIPv4Address(toward: host) ?? "127.0.0.1"
+                let streamURL = "http://\(localIP):\(boundPort)/live.ts"
+                appendLog("Stream URL: \(streamURL)")
+
+                phase = .connecting("Sending stream to \(sinkLabel)...")
+                _ = try? await client.stop()
+                try await client.setAVTransportURI(streamURL: streamURL, title: "MacMira (\(Host.current().localizedName ?? "Mac"))")
+                appendLog("DLNA SetAVTransportURI -> OK")
+
+                phase = .connecting("Starting playback on \(sinkLabel)...")
+                try await client.play()
+                appendLog("DLNA Play -> OK")
+
+                let audioTag = captureAudio ? " + AAC" : ""
+                phase = .streaming("Streaming to \(sinkLabel) (\(width)x\(height)@\(fps)\(audioTag))")
+                startStatsTimer()
+            } catch {
+                appendLog("DLNA start failed: \(error.localizedDescription)")
+                phase = .error("Connection failed: \(error.localizedDescription)")
+                stopMediaAndNetwork(sendStopMessage: false)
+            }
+        }
+    }
+
+    public func startMICECasting(host: String, port: UInt16 = 7250, sinkLabel: String) {
         stopCasting(sendStopMessage: false)
         logs.removeAll()
         packetsSent = 0
         megabytesSent = 0
         elapsedSeconds = 0
         phase = .connecting("Starting RTSP server...")
-        appendLog("Connecting to \(sinkLabel) (\(host):\(port))")
+        appendLog("Connecting to \(sinkLabel) (\(host):\(port)) via Miracast")
 
         let friendlyName = Host.current().localizedName ?? "MacBook"
         let rtsp = WFDSession(listenPort: 7236, localRTPPort: 19000, prefer1080p: prefer1080p, enableAudio: shareAudio)
@@ -352,7 +483,7 @@ public final class CastingController: ObservableObject {
         }
         rtsp.onPlay = { [weak self] params in
             Task { @MainActor [weak self] in
-                await self?.beginMediaPipeline(params: params)
+                await self?.beginRTPSession(params: params)
             }
         }
         rtsp.onTeardown = { [weak self] in
@@ -402,8 +533,7 @@ public final class CastingController: ObservableObject {
         }
     }
 
-    private func beginMediaPipeline(params: WFDNegotiatedParams) async {
-        // Resize virtual display to match the negotiated TV resolution if it's the selected target.
+    private func beginRTPSession(params: WFDNegotiatedParams) async {
         if shareMode == .desktop, let vID = virtualDisplay.displayID, selectedDisplayID == vID {
             _ = virtualDisplay.ensureDisplay(width: params.width, height: params.height, refreshRate: Double(params.fps))
         }
@@ -450,23 +580,33 @@ public final class CastingController: ObservableObject {
                 captureAudio: params.useAudio,
                 audioIsAAC: params.audioIsAAC
             )
-            streamStartedAt = Date()
-            statsTimer?.invalidate()
-            statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, let rtp = self.rtpSender else { return }
-                    let s = rtp.stats
-                    self.packetsSent = s.packets
-                    self.megabytesSent = Double(s.bytes) / 1_048_576.0
-                    if let started = self.streamStartedAt {
-                        self.elapsedSeconds = Int(Date().timeIntervalSince(started))
-                    }
-                }
-            }
+            startStatsTimer()
         } catch {
             appendLog("Failed to start capture/RTP: \(error.localizedDescription)")
             phase = .error("Capture failed: \(error.localizedDescription)")
             stopMediaAndNetwork(sendStopMessage: true)
+        }
+    }
+
+    private func startStatsTimer() {
+        streamStartedAt = Date()
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let http = self.httpTSServer {
+                    let s = http.stats
+                    self.packetsSent = s.packets
+                    self.megabytesSent = Double(s.bytes) / 1_048_576.0
+                } else if let rtp = self.rtpSender {
+                    let s = rtp.stats
+                    self.packetsSent = s.packets
+                    self.megabytesSent = Double(s.bytes) / 1_048_576.0
+                }
+                if let started = self.streamStartedAt {
+                    self.elapsedSeconds = Int(Date().timeIntervalSince(started))
+                }
+            }
         }
     }
 
@@ -477,6 +617,17 @@ public final class CastingController: ObservableObject {
 
         screenEncoder?.stop()
         screenEncoder = nil
+
+        if sendStopMessage, let dlna = dlnaClient {
+            Task {
+                _ = try? await dlna.stop()
+            }
+        }
+        dlnaClient = nil
+
+        httpTSServer?.stop()
+        httpTSServer = nil
+
         rtpSender?.stop()
         rtpSender = nil
         muxer = nil

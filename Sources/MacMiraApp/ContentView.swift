@@ -109,7 +109,7 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Direct IP: \(directIP)")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("\(directIP):\(controller.manualPort)")
+                                Text("Auto-detects DLNA or Miracast on \(directIP)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -119,7 +119,7 @@ struct ContentView: View {
                         .padding(.vertical, 10)
                         .background(Color.primary.opacity(0.06))
                     } else if controller.sinks.isEmpty {
-                        Text("Searching for Miracast displays on this Wi-Fi...")
+                        Text("Searching for DLNA and Miracast TVs on this Wi-Fi...")
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -140,7 +140,7 @@ struct ContentView: View {
                             isSelected: controller.selectedSinkID == sink.id,
                             isRenaming: renamingSinkID == sink.id,
                             renameDraft: $renameDraft,
-                            onSelect: { controller.selectedSinkID = sink.id },
+                            onSelect: { controller.selectSink(sink.id) },
                             onStartRename: {
                                 renameDraft = controller.nickname(for: sink) ?? ""
                                 renamingSinkID = sink.id
@@ -332,12 +332,14 @@ struct ContentView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
 
-                Divider()
+                if controller.selectedSink?.transport.isDLNA != true {
+                    Divider()
 
-                Toggle("Send SESSION_REQUEST before SOURCE_READY", isOn: $controller.sendSessionRequestFirst)
-                    .font(.system(size: 12))
-                    .toggleStyle(.checkbox)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Toggle("Send SESSION_REQUEST before SOURCE_READY", isOn: $controller.sendSessionRequestFirst)
+                        .font(.system(size: 12))
+                        .toggleStyle(.checkbox)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(14)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -507,7 +509,7 @@ private struct SinkRow: View {
     }
 
     private var metadataLine: String {
-        var parts: [String] = [sink.displayAddress]
+        var parts: [String] = [sink.transport.label, sink.displayAddress]
         if let host = sink.cleanHostname, host != sink.ipv4 {
             parts.append(host)
         }

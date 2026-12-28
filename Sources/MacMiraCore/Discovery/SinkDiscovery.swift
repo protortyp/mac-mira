@@ -3,9 +3,27 @@ import Network
 import Darwin
 import dnssd
 
+public enum SinkTransport: Hashable, Sendable {
+    case dlna(controlURL: String)
+    case mice
+
+    public var isDLNA: Bool {
+        if case .dlna = self { return true }
+        return false
+    }
+
+    public var label: String {
+        switch self {
+        case .dlna: return "DLNA"
+        case .mice: return "Miracast"
+        }
+    }
+}
+
 public struct MiracastSink: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
+    public let transport: SinkTransport
     public let hostname: String?
     public let ipv4: String?
     public let port: UInt16
@@ -18,6 +36,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     public let rawTXT: [String: String]
 
     public var stableKey: String {
+        if case .dlna = transport, let ipv4 { return "dlna:\(name):\(ipv4)" }
         if let mac = displayMAC, !mac.isEmpty { return "mac:\(mac.lowercased())" }
         if let ipv4, !ipv4.isEmpty { return "ip:\(ipv4)" }
         return id
@@ -28,6 +47,9 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     }
 
     public var cleanDisplayName: String {
+        if case .dlna = transport {
+            return name
+        }
         if let serial = upnpInfo?.serialNumber, !serial.isEmpty {
             return serial
         }
@@ -43,6 +65,9 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     }
 
     public var displayAddress: String {
+        if case .dlna = transport, let ipv4 {
+            return ipv4
+        }
         if let ipv4, !ipv4.isEmpty {
             return "\(ipv4):\(port)"
         }
@@ -65,6 +90,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
             customNickname,
             name,
             cleanDisplayName,
+            transport.label,
             cleanHostname,
             ipv4,
             displayAddress,
@@ -78,7 +104,6 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     }
 
     public static func stripCollisionSuffix(_ raw: String) -> String {
-        // Avahi/mDNS appends repeated "_xx:yy" suffixes when multiple identical hotel TVs share a VLAN.
         let pattern = #"(_[0-9a-fA-F]{2}:[0-9a-fA-F]{2})+$"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
         let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
@@ -89,6 +114,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     public init(
         id: String,
         name: String,
+        transport: SinkTransport = .mice,
         hostname: String? = nil,
         ipv4: String? = nil,
         port: UInt16 = 7250,
@@ -102,6 +128,7 @@ public struct MiracastSink: Identifiable, Hashable, Sendable {
     ) {
         self.id = id
         self.name = name
+        self.transport = transport
         self.hostname = hostname
         self.ipv4 = ipv4
         self.port = port
@@ -221,9 +248,11 @@ public final class SinkDiscovery: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.macmira.discovery")
     private var browser: NWBrowser?
-    private var resultsByID: [String: MiracastSink] = [:]
+    private var miceResultsByID: [String: MiracastSink] = [:]
+    private var dlnaResultsByID: [String: MiracastSink] = [:]
     private var activeResolvers: [String: PassiveResolver] = [:]
     private var enrichedIPs = Set<String>()
+    private var dlnaTask: Task<Void, Never>?
 
     public var onUpdate: (@Sendable ([MiracastSink]) -> Void)?
     public var onLog: (@Sendable (String) -> Void)?
@@ -235,6 +264,37 @@ public final class SinkDiscovery: @unchecked Sendable {
         queue.sync {
             enrichedIPs.removeAll()
         }
+
+        // 1. Discover DLNA MediaRenderers (works on LG webOS TVs even when multicast SSDP is blocked).
+        dlnaTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let renderers = await DLNADiscovery.discoverRenderers(onLog: self.onLog)
+            guard !Task.isCancelled else { return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                var fresh: [String: MiracastSink] = [:]
+                for dev in renderers {
+                    let id = "dlna:\(dev.udn ?? dev.ipv4)"
+                    let urlPort = URL(string: dev.avTransportControlURL)?.port.map(UInt16.init) ?? 1900
+                    fresh[id] = MiracastSink(
+                        id: id,
+                        name: dev.friendlyName,
+                        transport: .dlna(controlURL: dev.avTransportControlURL),
+                        hostname: dev.modelDescription,
+                        ipv4: dev.ipv4,
+                        port: urlPort,
+                        deviceName: dev.modelName,
+                        protocolVersion: "DLNA",
+                        sessionAvailable: true,
+                        upnpInfo: UPnPDeviceInfo(friendlyName: dev.friendlyName, modelName: dev.modelName)
+                    )
+                }
+                self.dlnaResultsByID = fresh
+                self.emitUpdate()
+            }
+        }
+
+        // 2. Discover Miracast over Infrastructure (_display._tcp) sinks via passive mDNS.
         let params = NWParameters.tcp
         params.includePeerToPeer = false
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.serviceType, domain: "local.")
@@ -262,6 +322,8 @@ public final class SinkDiscovery: @unchecked Sendable {
     }
 
     public func stop() {
+        dlnaTask?.cancel()
+        dlnaTask = nil
         browser?.cancel()
         browser = nil
         queue.sync {
@@ -287,11 +349,12 @@ public final class SinkDiscovery: @unchecked Sendable {
                 txt = record.dictionary
             }
 
-            let existing = resultsByID[id]
+            let existing = miceResultsByID[id]
             let sesAvail = (txt["ses_avail"] ?? "1") != "0"
             let sink = MiracastSink(
                 id: id,
                 name: name,
+                transport: .mice,
                 hostname: existing?.hostname,
                 ipv4: existing?.ipv4,
                 port: existing?.port ?? 7250,
@@ -303,7 +366,7 @@ public final class SinkDiscovery: @unchecked Sendable {
                 upnpInfo: existing?.upnpInfo,
                 rawTXT: txt.isEmpty ? (existing?.rawTXT ?? [:]) : txt
             )
-            resultsByID[id] = sink
+            miceResultsByID[id] = sink
 
             if sink.ipv4 == nil && activeResolvers[id] == nil {
                 startPassiveResolve(id: id, name: name, type: type, domain: domain)
@@ -314,7 +377,7 @@ public final class SinkDiscovery: @unchecked Sendable {
             activeResolvers[id]?.cancel()
             activeResolvers.removeValue(forKey: id)
         }
-        resultsByID = resultsByID.filter { currentIDs.contains($0.key) }
+        miceResultsByID = miceResultsByID.filter { currentIDs.contains($0.key) }
         emitUpdate()
     }
 
@@ -326,10 +389,11 @@ public final class SinkDiscovery: @unchecked Sendable {
             domain: domain,
             queue: queue
         ) { [weak self] sinkID, host, ipv4, port in
-            guard let self, let existing = self.resultsByID[sinkID] else { return }
-            self.resultsByID[sinkID] = MiracastSink(
+            guard let self, let existing = self.miceResultsByID[sinkID] else { return }
+            self.miceResultsByID[sinkID] = MiracastSink(
                 id: existing.id,
                 name: existing.name,
+                transport: .mice,
                 hostname: host ?? existing.hostname,
                 ipv4: ipv4 ?? existing.ipv4,
                 port: port,
@@ -361,10 +425,11 @@ public final class SinkDiscovery: @unchecked Sendable {
         Task.detached(priority: .utility) { [weak self] in
             guard let info = await SinkEnricher.fetchUPnPInfo(ipv4: ipv4) else { return }
             self?.queue.async { [weak self] in
-                guard let self, let existing = self.resultsByID[sinkID] else { return }
-                self.resultsByID[sinkID] = MiracastSink(
+                guard let self, let existing = self.miceResultsByID[sinkID] else { return }
+                self.miceResultsByID[sinkID] = MiracastSink(
                     id: existing.id,
                     name: existing.name,
+                    transport: .mice,
                     hostname: existing.hostname,
                     ipv4: existing.ipv4,
                     port: existing.port,
@@ -382,11 +447,15 @@ public final class SinkDiscovery: @unchecked Sendable {
     }
 
     private func emitUpdate() {
-        let sorted = resultsByID.values.sorted {
-            if $0.sessionAvailable != $1.sessionAvailable {
-                return $0.sessionAvailable && !$1.sessionAvailable
+        let combined = Array(dlnaResultsByID.values) + Array(miceResultsByID.values)
+        let sorted = combined.sorted { lhs, rhs in
+            if lhs.transport.isDLNA != rhs.transport.isDLNA {
+                return lhs.transport.isDLNA
             }
-            return ($0.ipv4 ?? $0.name).localizedCaseInsensitiveCompare($1.ipv4 ?? $1.name) == .orderedAscending
+            if lhs.sessionAvailable != rhs.sessionAvailable {
+                return lhs.sessionAvailable && !rhs.sessionAvailable
+            }
+            return (lhs.ipv4 ?? lhs.name).localizedCaseInsensitiveCompare(rhs.ipv4 ?? rhs.name) == .orderedAscending
         }
         onUpdate?(sorted)
     }

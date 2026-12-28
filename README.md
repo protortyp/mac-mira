@@ -1,6 +1,12 @@
 # MacMira
 
-Native macOS Miracast over Infrastructure (MS-MICE) sender. Shares a Mac display over existing Wi-Fi to Miracast-capable TVs that advertise `_display._tcp.local.` (including LG webOS, Samsung, Windows Wireless Display, and hospitality TVs).
+Native macOS wireless screen & audio casting app for TVs without AirPlay. Supports **DLNA MediaRenderers** (live HTTP MPEG-TS over Wi-Fi) and **Miracast over Infrastructure (MS-MICE)**, plus a built-in **Extended Virtual Desktop (`CGVirtualDisplay`)** so you can drag windows onto your TV while keeping your MacBook desktop free.
+
+## Features
+
+- **Automatic discovery**: finds DLNA MediaRenderers (multicast + local subnet unicast SSDP, even on hotel Wi-Fi that blocks multicast) and `_display._tcp.local.` Miracast sinks.
+- **Extended TV Desktop**: creates a 1080p/720p virtual second monitor (`MacMira TV`) positioned right of your main display, or lets you share your Built-in Desktop, any external monitor, or a single application window — with live switching mid-stream.
+- **Hardware pipeline**: `ScreenCaptureKit` display & system audio capture → `VideoToolbox` real-time H.264 + `AudioToolbox` AAC-LC 48 kHz → MPEG-2 TS muxer with static-screen keepalive → HTTP streaming (DLNA) or RTP/UDP (MS-MICE). Zero external dependencies.
 
 ## Requirements
 
@@ -8,18 +14,17 @@ Native macOS Miracast over Infrastructure (MS-MICE) sender. Shares a Mac display
 - Swift 6 / Xcode Command Line Tools
 - Screen Recording and Local Network permissions
 
-macOS does not expose Wi-Fi Direct (P2P) APIs to apps, so MacMira uses **MS-MICE** (TCP 7250 signaling + RTSP 7236 WFD negotiation + MPEG-TS over RTP/UDP) over the shared Wi-Fi network.
-
-## Build and run
+## Build and install
 
 ```bash
 swift test
-./scripts/build_app.sh
-open dist/MacMira.app
+./scripts/build_app.sh --install
+open /Applications/MacMira.app
 ```
 
-CLI discovery:
+CLI tools:
 
 ```bash
 swift run macmira-cli --list
+swift run macmira-cli --test-dlna <tv-ip>
 ```

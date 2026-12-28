@@ -164,4 +164,23 @@ final class MacMiraCoreTests: XCTestCase {
         XCTAssertTrue(sink.matches(query: "room 803", customNickname: "Room 803"))
         XCTAssertFalse(sink.matches(query: "10.40.9.9", customNickname: nil))
     }
+
+    func testDLNAXMLParsingAndEscaping() {
+        let sampleXML = """
+        <device>
+          <friendlyName>803MAXS7Z002</friendlyName>
+          <serviceList>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+              <controlURL>/AVTransport/abc-123/control.xml</controlURL>
+            </service>
+          </serviceList>
+        </device>
+        """
+        XCTAssertEqual(
+            DLNADiscovery.extractAVTransportControlURL(from: sampleXML),
+            "/AVTransport/abc-123/control.xml"
+        )
+        XCTAssertEqual(DLNAClient.xmlEscape("A & <B>"), "A &amp; &lt;B&gt;")
+    }
 }
