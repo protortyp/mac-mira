@@ -119,4 +119,22 @@ final class MacMiraCoreTests: XCTestCase {
             XCTAssertEqual(pkt[0], 0x47)
         }
     }
+
+    func testVirtualDisplayLifecycle() {
+        let mgr = VirtualDisplayManager()
+        XCTAssertFalse(mgr.isActive)
+
+        let id = mgr.ensureDisplay(width: 1920, height: 1080, refreshRate: 60.0)
+        XCTAssertNotNil(id)
+        XCTAssertNotEqual(id, 0)
+        XCTAssertTrue(mgr.isActive)
+
+        let bounds = CGDisplayBounds(id!)
+        XCTAssertEqual(Int(bounds.width), 1920)
+        XCTAssertEqual(Int(bounds.height), 1080)
+
+        mgr.destroy()
+        XCTAssertFalse(mgr.isActive)
+        XCTAssertNil(mgr.displayID)
+    }
 }

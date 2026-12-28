@@ -17,6 +17,7 @@ struct ContentView: View {
                     if showManualIP {
                         manualAddressSection
                     }
+                    sourceSection
                     settingsSection
                     if showLog {
                         logSection
@@ -82,7 +83,7 @@ struct ContentView: View {
 
             VStack(spacing: 0) {
                 if controller.sinks.isEmpty {
-                    Text("Searching for Miracast over Infrastructure displays on this Wi-Fi...")
+                    Text("Searching for Miracast displays on this Wi-Fi...")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -112,7 +113,7 @@ struct ContentView: View {
 
     private var manualAddressSection: some View {
         HStack(spacing: 10) {
-            TextField("TV IP address (e.g. 10.40.1.50)", text: $controller.manualHost)
+            TextField("TV IP address (e.g. 10.40.2.236)", text: $controller.manualHost)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: controller.manualHost) { _, newValue in
                     if !newValue.isEmpty {
@@ -125,31 +126,130 @@ struct ContentView: View {
         }
     }
 
+    private var sourceSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("What to share")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Picker("", selection: $controller.shareMode) {
+                    ForEach(CastingController.ShareMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 156)
+                .onChange(of: controller.shareMode) { _, _ in
+                    Task {
+                        await controller.refreshSources()
+                        await controller.applySelectionChangeLive()
+                    }
+                }
+
+                Button("Refresh") {
+                    Task { await controller.refreshSources() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 0) {
+                if controller.shareMode == .desktop {
+                    desktopRows
+                } else {
+                    windowRows
+                }
+            }
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var desktopRows: some View {
+        if controller.displays.isEmpty {
+            Text("Grant Screen Recording permission, then click Refresh.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+        } else {
+            ForEach(Array(controller.displays.enumerated()), id: \.element.id) { index, display in
+                DisplayRow(
+                    display: display,
+                    isSelected: controller.selectedDisplayID == display.id,
+                    onSelect: { controller.selectDisplay(display.id) },
+                    onRemoveVirtual: display.isVirtual ? { controller.removeVirtualDisplay() } : nil
+                )
+                if index < controller.displays.count - 1 || !controller.virtualDisplayActive {
+                    Divider().padding(.leading, 14)
+                }
+            }
+        }
+
+        if !controller.virtualDisplayActive {
+            Button {
+                controller.createVirtualDesktop()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Create Extended TV Desktop")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("Adds a 2nd virtual monitor so you can drag windows to the TV and keep using your Mac")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var windowRows: some View {
+        if controller.windows.isEmpty {
+            Text("No shareable application windows found.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+        } else {
+            ForEach(Array(controller.windows.prefix(12).enumerated()), id: \.element.id) { index, win in
+                WindowRow(
+                    window: win,
+                    isSelected: controller.selectedWindowID == win.id,
+                    onSelect: { controller.selectWindow(win.id) }
+                )
+                if index < min(controller.windows.count, 12) - 1 {
+                    Divider().padding(.leading, 14)
+                }
+            }
+        }
+    }
+
     private var settingsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("Stream")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 10) {
-                HStack {
-                    Text("Display")
-                        .font(.system(size: 13))
-                    Spacer()
-                    Picker("", selection: $controller.selectedDisplayID) {
-                        if controller.displays.isEmpty {
-                            Text("Primary Display").tag(UInt32?.none)
-                        }
-                        ForEach(controller.displays) { display in
-                            Text(display.title).tag(Optional(display.id))
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 260)
-                }
-
-                Divider()
-
                 HStack {
                     Text("Resolution")
                         .font(.system(size: 13))
@@ -337,5 +437,83 @@ private struct SinkRow: View {
             parts.append("v\(ver)")
         }
         return parts.joined(separator: "  ")
+    }
+}
+
+private struct DisplayRow: View {
+    let display: CaptureTarget
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onRemoveVirtual: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onSelect) {
+                HStack(spacing: 12) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(display.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(display.subtitle)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let onRemoveVirtual {
+                Button("Remove") {
+                    onRemoveVirtual()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
+    }
+}
+
+private struct WindowRow: View {
+    let window: WindowTarget
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 12) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(window.displayTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(window.width)x\(window.height)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
+        }
+        .buttonStyle(.plain)
     }
 }

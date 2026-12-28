@@ -1,9 +1,16 @@
 import Foundation
 import Combine
 import CoreGraphics
+import AppKit
 
 @MainActor
 public final class CastingController: ObservableObject {
+    public enum ShareMode: String, CaseIterable, Identifiable {
+        case desktop = "Desktop"
+        case window = "Window"
+        public var id: String { rawValue }
+    }
+
     public enum Phase: Equatable {
         case idle
         case connecting(String)
@@ -29,8 +36,13 @@ public final class CastingController: ObservableObject {
 
     @Published public private(set) var sinks: [MiracastSink] = []
     @Published public private(set) var displays: [CaptureTarget] = []
+    @Published public private(set) var windows: [WindowTarget] = []
+    @Published public private(set) var virtualDisplayActive: Bool = false
+
     @Published public var selectedSinkID: String?
+    @Published public var shareMode: ShareMode = .desktop
     @Published public var selectedDisplayID: UInt32?
+    @Published public var selectedWindowID: UInt32?
     @Published public var prefer1080p: Bool = true
     @Published public var shareAudio: Bool = true
     @Published public var bitrateMbps: Int = 8
@@ -45,6 +57,7 @@ public final class CastingController: ObservableObject {
     @Published public private(set) var elapsedSeconds: Int = 0
 
     private let discovery = SinkDiscovery()
+    private let virtualDisplay = VirtualDisplayManager()
     private var miceClient: MICEClient?
     private var wfdSession: WFDSession?
     private var muxer: MPEGTSMuxer?
@@ -52,6 +65,7 @@ public final class CastingController: ObservableObject {
     private var screenEncoder: ScreenEncoder?
     private var statsTimer: Timer?
     private var streamStartedAt: Date?
+    private var terminationObserver: NSObjectProtocol?
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -74,12 +88,23 @@ public final class CastingController: ObservableObject {
                 self?.appendLog(msg)
             }
         }
+
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stopCasting(sendStopMessage: true)
+                self?.removeVirtualDisplay()
+            }
+        }
     }
 
     public func startDiscovery() {
         discovery.start()
         Task {
-            await refreshDisplays()
+            await refreshSources()
         }
     }
 
@@ -87,15 +112,108 @@ public final class CastingController: ObservableObject {
         discovery.stop()
     }
 
-    public func refreshDisplays() async {
+    public func refreshSources() async {
         do {
-            let list = try await ScreenEncoder.availableDisplays()
-            self.displays = list
-            if self.selectedDisplayID == nil {
-                self.selectedDisplayID = list.first?.id
+            let result = try await ScreenEncoder.availableTargets(virtualDisplayID: virtualDisplay.displayID)
+            self.displays = result.displays
+            self.windows = result.windows
+            self.virtualDisplayActive = virtualDisplay.isActive
+
+            if let current = selectedDisplayID, !result.displays.contains(where: { $0.id == current }) {
+                selectedDisplayID = nil
+            }
+            if selectedDisplayID == nil {
+                selectedDisplayID = result.displays.first(where: { $0.isVirtual })?.id ?? result.displays.first?.id
+            }
+
+            if let currentWin = selectedWindowID, !result.windows.contains(where: { $0.id == currentWin }) {
+                selectedWindowID = nil
+            }
+            if selectedWindowID == nil {
+                selectedWindowID = result.windows.first?.id
             }
         } catch {
-            appendLog("Display query needs Screen Recording permission: \(error.localizedDescription)")
+            appendLog("Source query needs Screen Recording permission: \(error.localizedDescription)")
+        }
+    }
+
+    public func createVirtualDesktop() {
+        let width = prefer1080p ? 1920 : 1280
+        let height = prefer1080p ? 1080 : 720
+        guard let displayID = virtualDisplay.ensureDisplay(width: width, height: height, refreshRate: 60.0) else {
+            appendLog("Failed to create virtual extended desktop")
+            return
+        }
+        virtualDisplayActive = true
+        shareMode = .desktop
+        selectedDisplayID = displayID
+        appendLog("Created Extended TV Desktop (\(width)x\(height), ID \(displayID)) to the right of your main display")
+
+        Task {
+            // Give WindowServer a moment to register the new virtual display before querying ScreenCaptureKit.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await refreshSources()
+            selectedDisplayID = displayID
+            if case .streaming = phase {
+                await applySelectionChangeLive()
+            }
+        }
+    }
+
+    public func removeVirtualDisplay() {
+        let removedID = virtualDisplay.displayID
+        virtualDisplay.destroy()
+        virtualDisplayActive = false
+        if removedID != nil {
+            appendLog("Removed Extended TV Desktop")
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await refreshSources()
+            if case .streaming = phase, removedID != nil, selectedDisplayID == removedID {
+                await applySelectionChangeLive()
+            }
+        }
+    }
+
+    public func selectDisplay(_ id: UInt32) {
+        shareMode = .desktop
+        selectedDisplayID = id
+        if case .streaming = phase {
+            Task { await applySelectionChangeLive() }
+        }
+    }
+
+    public func selectWindow(_ id: UInt32) {
+        shareMode = .window
+        selectedWindowID = id
+        if case .streaming = phase {
+            Task { await applySelectionChangeLive() }
+        }
+    }
+
+    public func applySelectionChangeLive() async {
+        guard case .streaming = phase, let enc = screenEncoder else { return }
+        guard let selection = currentCaptureSelection() else { return }
+        do {
+            try await enc.switchSelection(selection)
+        } catch {
+            appendLog("Live switch failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func currentCaptureSelection() -> CaptureSelection? {
+        switch shareMode {
+        case .desktop:
+            if let id = selectedDisplayID ?? displays.first?.id {
+                return .display(id)
+            }
+            return .display(CGMainDisplayID())
+        case .window:
+            if let id = selectedWindowID ?? windows.first?.id {
+                return .window(id)
+            }
+            return nil
         }
     }
 
@@ -116,6 +234,11 @@ public final class CastingController: ObservableObject {
             label = host
         } else {
             phase = .error("Select a TV or enter an IP address.")
+            return
+        }
+
+        if shareMode == .window && selectedWindowID == nil {
+            phase = .error("Select a window to share.")
             return
         }
 
@@ -204,6 +327,12 @@ public final class CastingController: ObservableObject {
     }
 
     private func beginMediaPipeline(params: WFDNegotiatedParams) async {
+        // Resize virtual display to match the negotiated TV resolution if it's the selected target.
+        if shareMode == .desktop, let vID = virtualDisplay.displayID, selectedDisplayID == vID {
+            _ = virtualDisplay.ensureDisplay(width: params.width, height: params.height, refreshRate: Double(params.fps))
+        }
+
+        let selection = currentCaptureSelection() ?? .display(CGMainDisplayID())
         let mux = MPEGTSMuxer(includeAudio: params.useAudio, audioIsAAC: params.audioIsAAC)
         let rtp = RTPSender()
         let enc = ScreenEncoder()
@@ -236,7 +365,7 @@ public final class CastingController: ObservableObject {
         do {
             try rtp.start(host: params.sinkHost, remotePort: params.sinkRTPPort, localPort: params.localRTPPort)
             try await enc.start(
-                displayID: selectedDisplayID,
+                selection: selection,
                 width: params.width,
                 height: params.height,
                 fps: params.fps,

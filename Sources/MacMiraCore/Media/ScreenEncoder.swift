@@ -4,21 +4,62 @@ import VideoToolbox
 import AudioToolbox
 import CoreMedia
 import CoreVideo
+import CoreGraphics
 
 public struct CaptureTarget: Identifiable, Hashable, Sendable {
     public let id: UInt32
     public let title: String
+    public let subtitle: String
     public let width: Int
     public let height: Int
     public let isMain: Bool
+    public let isVirtual: Bool
 
-    public init(id: UInt32, title: String, width: Int, height: Int, isMain: Bool) {
+    public init(
+        id: UInt32,
+        title: String,
+        subtitle: String,
+        width: Int,
+        height: Int,
+        isMain: Bool,
+        isVirtual: Bool = false
+    ) {
         self.id = id
         self.title = title
+        self.subtitle = subtitle
         self.width = width
         self.height = height
         self.isMain = isMain
+        self.isVirtual = isVirtual
     }
+}
+
+public struct WindowTarget: Identifiable, Hashable, Sendable {
+    public let id: UInt32
+    public let appName: String
+    public let title: String
+    public let width: Int
+    public let height: Int
+
+    public var displayTitle: String {
+        if title.isEmpty {
+            return appName
+        }
+        return "\(appName) — \(title)"
+    }
+
+    public init(id: UInt32, appName: String, title: String, width: Int, height: Int) {
+        self.id = id
+        self.appName = appName
+        self.title = title
+        self.width = width
+        self.height = height
+    }
+}
+
+public enum CaptureSelection: Hashable, Sendable {
+    case display(CGDirectDisplayID)
+    case window(CGWindowID)
 }
 
 public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -39,22 +80,67 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     public var onLog: (@Sendable (String) -> Void)?
     public var onError: (@Sendable (Error) -> Void)?
 
-    public static func availableDisplays() async throws -> [CaptureTarget] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        return content.displays.enumerated().map { idx, display in
-            let label = idx == 0 ? "Built-in / Primary Display" : "Display \(idx + 1)"
+    public static func availableTargets(virtualDisplayID: CGDirectDisplayID?) async throws -> (displays: [CaptureTarget], windows: [WindowTarget]) {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let mainID = CGMainDisplayID()
+
+        var externalIndex = 1
+        let displays: [CaptureTarget] = content.displays.map { display in
+            let isVirtual = (virtualDisplayID != nil && display.displayID == virtualDisplayID)
+            let isMain = display.displayID == mainID
+            let title: String
+            let subtitle: String
+            if isVirtual {
+                title = "MacMira TV Desktop"
+                subtitle = "Extended virtual desktop  \(display.width)x\(display.height)"
+            } else if isMain {
+                title = "Built-in Desktop"
+                subtitle = "Primary display  \(display.width)x\(display.height)"
+            } else {
+                title = "External Desktop \(externalIndex)"
+                externalIndex += 1
+                subtitle = "Connected monitor  \(display.width)x\(display.height)"
+            }
             return CaptureTarget(
                 id: display.displayID,
-                title: "\(label) (\(display.width)x\(display.height))",
+                title: title,
+                subtitle: subtitle,
                 width: display.width,
                 height: display.height,
-                isMain: idx == 0
+                isMain: isMain,
+                isVirtual: isVirtual
             )
+        }.sorted { lhs, rhs in
+            if lhs.isVirtual != rhs.isVirtual { return lhs.isVirtual }
+            if lhs.isMain != rhs.isMain { return lhs.isMain }
+            return lhs.title < rhs.title
         }
+
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let windows: [WindowTarget] = content.windows.compactMap { win in
+            guard win.windowLayer == 0 else { return nil }
+            guard win.frame.width >= 200, win.frame.height >= 120 else { return nil }
+            guard let app = win.owningApplication, app.processID != currentPID else { return nil }
+            let appName = app.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !appName.isEmpty else { return nil }
+            let winTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if winTitle.isEmpty && appName == "Window Server" { return nil }
+            return WindowTarget(
+                id: win.windowID,
+                appName: appName,
+                title: winTitle,
+                width: Int(win.frame.width),
+                height: Int(win.frame.height)
+            )
+        }.sorted { lhs, rhs in
+            lhs.displayTitle.localizedCaseInsensitiveCompare(rhs.displayTitle) == .orderedAscending
+        }
+
+        return (displays, windows)
     }
 
     public func start(
-        displayID: CGDirectDisplayID?,
+        selection: CaptureSelection,
         width: Int,
         height: Int,
         fps: Int,
@@ -65,11 +151,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     ) async throws {
         stop()
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
-            throw NSError(domain: "MacMira.Capture", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display available to capture"])
-        }
-
+        let filter = try await makeFilter(for: selection)
         try setupEncoder(width: width, height: height, fps: fps, bitrateMbps: bitrateMbps, useHighProfile: useHighProfile)
 
         self.audioOutputIsAAC = audioIsAAC
@@ -78,7 +160,6 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             try setupAACEncoder()
         }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
@@ -106,6 +187,29 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         try await stream.startCapture()
         let audioLabel = captureAudio ? (audioIsAAC ? " + AAC 48kHz" : " + LPCM 48kHz") : ""
         onLog?("Capturing \(width)x\(height)@\(fps) fps (\(bitrateMbps) Mbps H.264\(audioLabel))")
+    }
+
+    public func switchSelection(_ selection: CaptureSelection) async throws {
+        guard isRunning, let stream else { return }
+        let filter = try await makeFilter(for: selection)
+        try await stream.updateContentFilter(filter)
+        onLog?("Switched shared source live")
+    }
+
+    private func makeFilter(for selection: CaptureSelection) async throws -> SCContentFilter {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        switch selection {
+        case .display(let displayID):
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+                throw NSError(domain: "MacMira.Capture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Selected display not found"])
+            }
+            return SCContentFilter(display: display, excludingWindows: [])
+        case .window(let windowID):
+            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+                throw NSError(domain: "MacMira.Capture", code: 2, userInfo: [NSLocalizedDescriptionKey: "Selected window is no longer open"])
+            }
+            return SCContentFilter(desktopIndependentWindow: window)
+        }
     }
 
     public func stop() {
@@ -262,7 +366,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         pcmRingBuffer.append(pcm16Interleaved)
 
         if audioOutputIsAAC {
-            let frameBytes = 1024 * 4 // 1024 stereo 16-bit samples
+            let frameBytes = 1024 * 4
             while pcmRingBuffer.count >= frameBytes {
                 let chunk = Data(pcmRingBuffer.prefix(frameBytes))
                 pcmRingBuffer.removeFirst(frameBytes)
@@ -271,7 +375,6 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
                 }
             }
         } else {
-            // WFD LPCM: 480 samples (10 ms at 48 kHz) = 1920 bytes big-endian 16-bit stereo.
             let frameBytes = 480 * 4
             while pcmRingBuffer.count >= frameBytes {
                 let chunk = Data(pcmRingBuffer.prefix(frameBytes))
@@ -343,11 +446,10 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let rawAACLen = Int(packetDesc.mDataByteSize)
         guard rawAACLen > 0, rawAACLen <= outBuffer.count else { return nil }
 
-        // 7-byte ADTS header for AAC-LC, 48 kHz (freqIdx=3), stereo (chanCfg=2).
         let frameLen = rawAACLen + 7
         var adts = Data(capacity: frameLen)
         adts.append(0xFF)
-        adts.append(0xF1) // MPEG-4, Layer 0, no CRC
+        adts.append(0xF1)
         adts.append(UInt8(((2 - 1) << 6) | (3 << 2) | (2 >> 2)))
         adts.append(UInt8(((2 & 3) << 6) | ((frameLen >> 11) & 0x03)))
         adts.append(UInt8((frameLen >> 3) & 0xFF))
