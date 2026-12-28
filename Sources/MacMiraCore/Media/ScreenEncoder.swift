@@ -74,6 +74,14 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private let ptsLock = NSLock()
     private var encodedFrameCount: UInt64 = 0
     private var isRunning = false
+    private var forceKeyframeFlag = false
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastVideoFrameTime: CFAbsoluteTime = 0
+    private var lastAudioFrameTime: CFAbsoluteTime = 0
+    private var captureAudioEnabled = false
+    private var streamFPS: Int = 30
+    private var keepaliveTimer: DispatchSourceTimer?
+    private var startHostTime: CFAbsoluteTime = 0
 
     public var onEncodedFrame: (@Sendable (_ annexB: Data, _ pts90k: UInt64, _ isKeyframe: Bool) -> Void)?
     public var onEncodedAudio: (@Sendable (_ payload: Data, _ pts90k: UInt64) -> Void)?
@@ -180,19 +188,37 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         }
         self.stream = stream
-        ptsLock.withLock { startPTS = nil }
+        ptsLock.withLock {
+            startPTS = nil
+            startHostTime = CFAbsoluteTimeGetCurrent()
+        }
         self.encodedFrameCount = 0
+        self.forceKeyframeFlag = true
+        self.lastPixelBuffer = nil
+        self.lastVideoFrameTime = CFAbsoluteTimeGetCurrent()
+        self.lastAudioFrameTime = CFAbsoluteTimeGetCurrent()
+        self.captureAudioEnabled = captureAudio
+        self.streamFPS = max(1, fps)
         self.isRunning = true
 
         try await stream.startCapture()
+        startKeepaliveTimer()
         let audioLabel = captureAudio ? (audioIsAAC ? " + AAC 48kHz" : " + LPCM 48kHz") : ""
         onLog?("Capturing \(width)x\(height)@\(fps) fps (\(bitrateMbps) Mbps H.264\(audioLabel))")
+    }
+
+    public func forceNextKeyframe() {
+        videoQueue.async { [weak self] in
+            self?.forceKeyframeFlag = true
+            self?.encodeKeepaliveVideoFrame()
+        }
     }
 
     public func switchSelection(_ selection: CaptureSelection) async throws {
         guard isRunning, let stream else { return }
         let filter = try await makeFilter(for: selection)
         try await stream.updateContentFilter(filter)
+        forceNextKeyframe()
         onLog?("Switched shared source live")
     }
 
@@ -214,10 +240,13 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     public func stop() {
         isRunning = false
+        keepaliveTimer?.cancel()
+        keepaliveTimer = nil
         if let stream {
             stream.stopCapture { _ in }
         }
         stream = nil
+        lastPixelBuffer = nil
 
         if let session = compressionSession {
             VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
@@ -231,6 +260,71 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         audioConverter = nil
         pcmRingBuffer.removeAll()
         ptsLock.withLock { startPTS = nil }
+    }
+
+    private func startKeepaliveTimer() {
+        keepaliveTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: videoQueue)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isRunning else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - self.lastVideoFrameTime >= 0.12 {
+                self.encodeKeepaliveVideoFrame()
+            }
+            if self.captureAudioEnabled && (now - self.lastAudioFrameTime >= 0.08) {
+                self.audioQueue.async { [weak self] in
+                    self?.emitSilentAudioKeepalive()
+                }
+            }
+        }
+        keepaliveTimer = timer
+        timer.resume()
+    }
+
+    private func encodeKeepaliveVideoFrame() {
+        guard isRunning, let session = compressionSession, let pixelBuffer = lastPixelBuffer else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = max(0.0, now - startHostTime)
+        let pts = CMTime(seconds: elapsed, preferredTimescale: 90_000)
+        let duration = CMTime(value: 1, timescale: CMTimeScale(streamFPS))
+        lastVideoFrameTime = now
+
+        var flags: VTEncodeInfoFlags = []
+        var properties: [CFString: Any] = [:]
+        if forceKeyframeFlag {
+            properties[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
+            forceKeyframeFlag = false
+        }
+        encodedFrameCount += 1
+
+        VTCompressionSessionEncodeFrame(
+            session,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: duration,
+            frameProperties: properties.isEmpty ? nil : (properties as CFDictionary),
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &flags
+        )
+    }
+
+    private func emitSilentAudioKeepalive() {
+        guard isRunning, captureAudioEnabled else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastAudioFrameTime >= 0.08 else { return }
+        lastAudioFrameTime = now
+        let elapsed = max(0.0, now - startHostTime)
+        let pts90k = UInt64(elapsed * 90_000.0)
+        if audioOutputIsAAC {
+            let silence = Data(count: 1024 * 4)
+            if let adts = encodeAACADTS(pcm16: silence) {
+                onEncodedAudio?(adts, pts90k)
+            }
+        } else {
+            let silence = Data(count: 480 * 4)
+            onEncodedAudio?(silence, pts90k)
+        }
     }
 
     private func setupEncoder(width: Int, height: Int, fps: Int, bitrateMbps: Int, useHighProfile: Bool) throws {
@@ -254,7 +348,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
         let profile: CFString = useHighProfile
             ? kVTProfileLevel_H264_High_AutoLevel
-            : kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+            : kVTProfileLevel_H264_Main_AutoLevel
         let bitRate = max(1_500_000, bitrateMbps * 1_000_000)
 
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -334,14 +428,19 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let duration = CMSampleBufferGetDuration(sampleBuffer)
-        _ = relativePTS90k(for: pts)
+        let now = CFAbsoluteTimeGetCurrent()
+        lastPixelBuffer = pixelBuffer
+        lastVideoFrameTime = now
+
+        let elapsed = max(0.0, now - startHostTime)
+        let pts = CMTime(seconds: elapsed, preferredTimescale: 90_000)
+        let duration = CMTime(value: 1, timescale: CMTimeScale(streamFPS))
 
         var flags: VTEncodeInfoFlags = []
         var properties: [CFString: Any] = [:]
-        if encodedFrameCount == 0 {
+        if encodedFrameCount == 0 || forceKeyframeFlag {
             properties[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
+            forceKeyframeFlag = false
         }
         encodedFrameCount += 1
 
@@ -362,7 +461,9 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             return
         }
 
-        let pts90k = relativePTS90k(for: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let now = CFAbsoluteTimeGetCurrent()
+        lastAudioFrameTime = now
+        let pts90k = UInt64(max(0.0, now - startHostTime) * 90_000.0)
         pcmRingBuffer.append(pcm16Interleaved)
 
         if audioOutputIsAAC {
@@ -559,7 +660,7 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard isRunning else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let pts90k = relativePTS90k(for: pts)
+        let pts90k = UInt64(max(0.0, CMTimeGetSeconds(pts)) * 90_000.0)
 
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
