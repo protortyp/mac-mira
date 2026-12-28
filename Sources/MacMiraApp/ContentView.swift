@@ -136,7 +136,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(14)
                     } else {
-                        Text("No discovered TV matches \"\(controller.tvQuery)\". Enter a full IP (e.g. 10.40.2.236) to connect directly.")
+                        Text("No discovered TV matches \"\(controller.tvQuery)\". Enter a full IP (e.g. 192.168.1.50) to connect directly.")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)

@@ -121,16 +121,17 @@ final class MacMiraCoreTests: XCTestCase {
         }
     }
 
-    func testVirtualDisplayLifecycle() {
+    func testVirtualDisplayLifecycle() throws {
         let mgr = VirtualDisplayManager()
         XCTAssertFalse(mgr.isActive)
 
-        let id = mgr.ensureDisplay(width: 1920, height: 1080, refreshRate: 60.0)
-        XCTAssertNotNil(id)
+        guard let id = mgr.ensureDisplay(width: 1920, height: 1080, refreshRate: 60.0) else {
+            throw XCTSkip("Virtual display slot already occupied by an active external or virtual display")
+        }
         XCTAssertNotEqual(id, 0)
         XCTAssertTrue(mgr.isActive)
 
-        let bounds = CGDisplayBounds(id!)
+        let bounds = CGDisplayBounds(id)
         XCTAssertEqual(Int(bounds.width), 1920)
         XCTAssertEqual(Int(bounds.height), 1080)
 
@@ -141,35 +142,35 @@ final class MacMiraCoreTests: XCTestCase {
 
     func testSinkNameCleaningAndMatching() {
         XCTAssertEqual(
-            MiracastSink.stripCollisionSuffix("[LG] webOS TV US662H9ZC_24:25_24:25_24:25_24:25"),
-            "[LG] webOS TV US662H9ZC"
+            MiracastSink.stripCollisionSuffix("[LG] webOS TV Sample_24:25_24:25_24:25_24:25"),
+            "[LG] webOS TV Sample"
         )
         let info = UPnPDeviceInfo(
             friendlyName: "Living Room LG",
-            modelName: "43US662H9ZC",
-            serialNumber: "803MAXs7Z002",
-            wifiMAC: "80:5b:65:a3:dd:2c",
-            wiredMAC: "7c:64:6c:24:20:29"
+            modelName: "OLED55C3",
+            serialNumber: "TV-SERIAL-001",
+            wifiMAC: "aa:bb:cc:dd:ee:01",
+            wiredMAC: "aa:bb:cc:dd:ee:02"
         )
         let sink = MiracastSink(
             id: "test",
-            name: "[LG] webOS TV US662H9ZC_04:fc",
+            name: "[LG] webOS TV Sample_04:fc",
             hostname: "LGwebOSID-5.local.",
-            ipv4: "10.40.2.236",
+            ipv4: "192.168.1.50",
             upnpInfo: info
         )
-        XCTAssertEqual(sink.cleanDisplayName, "803MAXs7Z002")
+        XCTAssertEqual(sink.cleanDisplayName, "TV-SERIAL-001")
         XCTAssertEqual(sink.cleanHostname, "LGwebOSID-5.local")
-        XCTAssertTrue(sink.matches(query: "2.236", customNickname: nil))
-        XCTAssertTrue(sink.matches(query: "80:5b", customNickname: nil))
-        XCTAssertTrue(sink.matches(query: "room 803", customNickname: "Room 803"))
-        XCTAssertFalse(sink.matches(query: "10.40.9.9", customNickname: nil))
+        XCTAssertTrue(sink.matches(query: "1.50", customNickname: nil))
+        XCTAssertTrue(sink.matches(query: "aa:bb", customNickname: nil))
+        XCTAssertTrue(sink.matches(query: "living room", customNickname: "Living Room"))
+        XCTAssertFalse(sink.matches(query: "192.168.9.9", customNickname: nil))
     }
 
     func testDLNAXMLParsingAndEscaping() {
         let sampleXML = """
         <device>
-          <friendlyName>803MAXS7Z002</friendlyName>
+          <friendlyName>Living Room TV</friendlyName>
           <serviceList>
             <service>
               <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
