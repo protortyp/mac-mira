@@ -85,7 +85,6 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     public var onEncodedFrame: (@Sendable (_ annexB: Data, _ pts90k: UInt64, _ isKeyframe: Bool) -> Void)?
     public var onEncodedAudio: (@Sendable (_ payload: Data, _ pts90k: UInt64) -> Void)?
-    public var onPreviewSurface: (@Sendable (_ surface: IOSurfaceRef) -> Void)?
     public var onLog: (@Sendable (String) -> Void)?
     public var onError: (@Sendable (Error) -> Void)?
 
@@ -449,10 +448,6 @@ public final class ScreenEncoder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let now = CFAbsoluteTimeGetCurrent()
         lastPixelBuffer = pixelBuffer
         lastVideoFrameTime = now
-
-        if let onPreviewSurface, let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() {
-            onPreviewSurface(surface)
-        }
 
         let elapsed = max(0.0, now - startHostTime)
         let pts = CMTime(seconds: elapsed, preferredTimescale: 90_000)

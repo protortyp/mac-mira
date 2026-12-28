@@ -6,6 +6,7 @@ APP_NAME="MacMira"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS}/MacOS"
+RESOURCES_DIR="${CONTENTS}/Resources"
 
 cd "${ROOT_DIR}"
 swift build -c release --product MacMiraApp
@@ -13,9 +14,15 @@ swift build -c release --product MacMiraApp
 BIN_PATH="$(swift build -c release --show-bin-path)/MacMiraApp"
 
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
+
+ICONSET_DIR="${ROOT_DIR}/dist/AppIcon.iconset"
+rm -rf "${ICONSET_DIR}"
+swift "${ROOT_DIR}/scripts/generate_icon.swift" "${ICONSET_DIR}"
+iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns"
+rm -rf "${ICONSET_DIR}"
 
 cat > "${CONTENTS}/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -26,6 +33,8 @@ cat > "${CONTENTS}/Info.plist" << 'EOF'
     <string>MacMira</string>
     <key>CFBundleIdentifier</key>
     <string>com.macmira.app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleName</key>
     <string>MacMira</string>
     <key>CFBundleDisplayName</key>
@@ -37,7 +46,7 @@ cat > "${CONTENTS}/Info.plist" << 'EOF'
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>14.2</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
@@ -45,7 +54,7 @@ cat > "${CONTENTS}/Info.plist" << 'EOF'
     <key>NSAudioCaptureUsageDescription</key>
     <string>MacMira captures audio from apps shown on your TV so their sound plays on the TV instead of your Mac speakers.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>MacMira discovers and connects to Miracast TVs on your local Wi-Fi network.</string>
+    <string>MacMira discovers and streams to DLNA and Miracast TVs on your local Wi-Fi network.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_display._tcp</string>
